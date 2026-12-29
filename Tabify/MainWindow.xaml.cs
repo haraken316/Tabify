@@ -27,6 +27,9 @@ namespace Tabify
             public ImageSource? Icon;       // ⭐ アプリのアイコン（null許容）
             public TranslateTransform Shift = new();
             public NativeMethods.RECT OriginalRect;  // アタッチ前の元サイズ (#W-007)
+            public IntPtr OriginalStyle;
+            public IntPtr OriginalParent;
+            public bool HasOriginalStyle;
         }
 
         private readonly List<TabData> _tabs = new();
@@ -64,6 +67,10 @@ namespace Tabify
         // Win32
         private NativeMethods.WinEventDelegate _winEventProc = null!;
         private IntPtr _hookID = IntPtr.Zero;
+        private IntPtr _destroyHookID = IntPtr.Zero;
+        private bool _isDark = true;
+        private IntPtr _lastSyncHWnd = IntPtr.Zero;
+        private int _lastSyncX, _lastSyncY, _lastSyncCx, _lastSyncCy;
         private IntPtr _capturedHWnd = IntPtr.Zero;
         private readonly Dictionary<IntPtr, IntPtr> _origStyles = new();
         private readonly Dictionary<IntPtr, IntPtr> _origParents = new();
@@ -86,7 +93,7 @@ namespace Tabify
         public MainWindow()
         {
             InitializeComponent();
-            _syncTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(15) };
+            _syncTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
             _syncTimer.Tick += (_, _) => { if (!_isWindowMoving) { SyncActiveWindow(); UpdateTabTitles(); } };
 
             _highlightTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
@@ -97,7 +104,12 @@ namespace Tabify
                 NativeMethods.EVENT_SYSTEM_MOVESIZESTART,
                 NativeMethods.EVENT_SYSTEM_MOVESIZEEND,
                 IntPtr.Zero, _winEventProc, 0, 0,
-                NativeMethods.WINEVENT_OUTOFCONTEXT);
+                NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
+            _destroyHookID = NativeMethods.SetWinEventHook(
+                NativeMethods.EVENT_OBJECT_DESTROY,
+                NativeMethods.EVENT_OBJECT_DESTROY,
+                IntPtr.Zero, _winEventProc, 0, 0,
+                NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
 
             Activated += (_, _) => BringSelectedToFront();
             StateChanged += (_, _) => UpdateMaximizeIcon();
@@ -135,6 +147,7 @@ namespace Tabify
                     isDark = (lightMode == 0);
             }
             catch { }
+            _isDark = isDark;
 
             // タイトルバー等のDWMダークモード指定
             var hwnd = new WindowInteropHelper(this).EnsureHandle();
@@ -200,7 +213,8 @@ namespace Tabify
                     break;
                 case NativeMethods.WM_MOVE:
                 case NativeMethods.WM_SIZE:
-                    if (_isWindowMoving) ApplySync(DispatcherPriority.Render);
+                case NativeMethods.WM_WINDOWPOSCHANGED:
+                    ApplySync(DispatcherPriority.Render);
                     break;
             }
             return IntPtr.Zero;
@@ -253,6 +267,15 @@ namespace Tabify
         private void WinEventProc(IntPtr hook, uint evt, IntPtr hwnd,
             int idObj, int idChild, uint thread, uint time)
         {
+            if (evt == NativeMethods.EVENT_OBJECT_DESTROY)
+            {
+                if (idObj == 0 && idChild == 0)
+                {
+                    var dead = _tabs.Find(t => t.HWnd == hwnd);
+                    if (dead != null) Dispatcher.BeginInvoke(new Action(() => RemoveDeadTab(dead)));
+                }
+                return;
+            }
             var me = new WindowInteropHelper(this).Handle;
             if (hwnd == me) return;
             NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
@@ -290,7 +313,7 @@ namespace Tabify
             }
         }
 
-        public void ForceAttach(IntPtr hWnd, string title, ImageSource icon)
+        public void ForceAttach(IntPtr hWnd, string title, ImageSource icon, NativeMethods.RECT originalRect = default, IntPtr originalStyle = default, IntPtr originalParent = default, bool hasOriginalStyle = false)
         {
             try
             {
@@ -305,21 +328,29 @@ namespace Tabify
                 var currentParent = NativeMethods.GetWindowLongPtr(hWnd, NativeMethods.GWLP_HWNDPARENT);
                 if (currentParent != myHandle)
                 {
-                    // 元のスタイル情報が未登録なら登録する（別Tabifyから来た場合は既に変更済み）
-                    if (!_origStyles.ContainsKey(hWnd))
+                    // 別Tabifyから引き継いだ元のスタイルを優先する。
+                    // 引き継ぎがない場合のみ現在の（変更済みの可能性がある）値を登録する。
+                    if (hasOriginalStyle)
                     {
-                        _origStyles[hWnd] = NativeMethods.GetWindowLongPtr(hWnd, NativeMethods.GWL_STYLE);
+                        _origStyles[hWnd] = originalStyle;
+                        _origParents[hWnd] = originalParent;
                     }
-                    if (!_origParents.ContainsKey(hWnd))
+                    else
                     {
-                        _origParents[hWnd] = currentParent;
+                        if (!_origStyles.ContainsKey(hWnd))
+                            _origStyles[hWnd] = NativeMethods.GetWindowLongPtr(hWnd, NativeMethods.GWL_STYLE);
+                        if (!_origParents.ContainsKey(hWnd))
+                            _origParents[hWnd] = currentParent;
                     }
                     NativeMethods.SetWindowLongPtr(hWnd, NativeMethods.GWLP_HWNDPARENT, myHandle);
                     NativeMethods.SetWindowPos(hWnd, IntPtr.Zero, 0, 0, 0, 0,
                         NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_FRAMECHANGED);
                 }
 
-                var tab = new TabData { HWnd = hWnd, Title = title, Icon = icon };
+                var tab = new TabData { HWnd = hWnd, Title = title, Icon = icon, OriginalRect = originalRect,
+                    OriginalStyle = hasOriginalStyle ? originalStyle : (_origStyles.TryGetValue(hWnd, out var os) ? os : IntPtr.Zero),
+                    OriginalParent = hasOriginalStyle ? originalParent : (_origParents.TryGetValue(hWnd, out var op2) ? op2 : IntPtr.Zero),
+                    HasOriginalStyle = hasOriginalStyle || _origStyles.ContainsKey(hWnd) };
                 tab.Header = BuildTabHeader(tab);
                 tab.Header.RenderTransform = tab.Shift;
                 
@@ -366,14 +397,18 @@ namespace Tabify
                 // アタッチ前の元サイズを記録 (#W-007)
                 NativeMethods.GetWindowRect(hWnd, out var origRect);
 
+                IntPtr capturedStyle = IntPtr.Zero, capturedParent = IntPtr.Zero;
+                bool captured = false;
                 if (!_origStyles.ContainsKey(hWnd))
                 {
                     var style = NativeMethods.GetWindowLongPtr(hWnd, NativeMethods.GWL_STYLE);
+                    capturedStyle = style; captured = true;
                     _origStyles[hWnd] = style;
                     var ns = style.ToInt64() & ~(NativeMethods.WS_THICKFRAME | NativeMethods.WS_CAPTION);
                     NativeMethods.SetWindowLongPtr(hWnd, NativeMethods.GWL_STYLE, new IntPtr(ns));
 
                     var op = NativeMethods.GetWindowLongPtr(hWnd, NativeMethods.GWLP_HWNDPARENT);
+                    capturedParent = op;
                     _origParents[hWnd] = op;
                     NativeMethods.SetWindowLongPtr(hWnd, NativeMethods.GWLP_HWNDPARENT,
                 new WindowInteropHelper(this).Handle);
@@ -386,7 +421,10 @@ namespace Tabify
                 // ⭐ 非同期でアイコンを取得（UIを止めないように）
                 var iconSource = await GetAppIconAsync(hWnd);
 
-                var tab = new TabData { HWnd = hWnd, Title = GetTitle(hWnd), Icon = iconSource };
+                var tab = new TabData { HWnd = hWnd, Title = GetTitle(hWnd), Icon = iconSource, OriginalRect = origRect,
+                    OriginalStyle = captured ? capturedStyle : (_origStyles.TryGetValue(hWnd, out var os3) ? os3 : IntPtr.Zero),
+                    OriginalParent = captured ? capturedParent : (_origParents.TryGetValue(hWnd, out var op3) ? op3 : IntPtr.Zero),
+                    HasOriginalStyle = captured || _origStyles.ContainsKey(hWnd) };
                 tab.Header = BuildTabHeader(tab);
                 tab.Header.RenderTransform = tab.Shift;
 
@@ -408,7 +446,7 @@ namespace Tabify
             }
             catch (Exception ex)
             {
-                System.IO.File.WriteAllText(@"C:\Users\harak\Documents\MyGit\work\20260301-likeGroupy\attach_error.log", ex.ToString());
+                LogError("AttachWindow", ex);
                 System.Diagnostics.Debug.WriteLine($"AttachWindow Error: {ex.Message}");
                 // UIに直接例外の中身を表示してユーザーから情報を得る
                 ShowDropHintTemporary($"⚠ 統合失敗(Exception):\n{ex.GetType().Name}: {ex.Message}");
@@ -542,13 +580,7 @@ namespace Tabify
             {
                 if (grid.Children[0] is Border inner)
                 {
-                    bool isDark = true;
-                    try
-                    {
-                        using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-                        if (key != null && key.GetValue("AppsUseLightTheme") is int lightMode)
-                            isDark = (lightMode == 0);
-                    } catch {}
+                    bool isDark = _isDark;
                     
                     var activeColor = isDark ? Color.FromRgb(0x4a, 0x4a, 0x4a) : Color.FromRgb(0xd0, 0xd0, 0xd0);
                     inner.Background = new SolidColorBrush(isActive ? activeColor : Colors.Transparent);
@@ -574,7 +606,9 @@ namespace Tabify
 
                 if (t.TitleText != null)
                     t.TitleText.Foreground = new SolidColorBrush(
-                        sel ? Colors.White : Color.FromRgb(0xaa, 0xaa, 0xaa));
+                        _isDark
+                            ? (sel ? Colors.White : Color.FromRgb(0xaa, 0xaa, 0xaa))
+                            : (sel ? Colors.Black : Color.FromRgb(0x66, 0x66, 0x66)));
 
                 if (!sel) NativeMethods.ShowWindow(t.HWnd, NativeMethods.SW_HIDE);
             }
@@ -909,7 +943,10 @@ namespace Tabify
                                         RecalcTabWidths();
                                         LayoutTabs();
 
-                                        otherMain.ForceAttach(targetTab.HWnd, targetTab.Title, targetTab.Icon!);
+                                        _origStyles.Remove(targetTab.HWnd);
+                                        _origParents.Remove(targetTab.HWnd);
+                                        otherMain.ForceAttach(targetTab.HWnd, targetTab.Title, targetTab.Icon!,
+                                            targetTab.OriginalRect, targetTab.OriginalStyle, targetTab.OriginalParent, targetTab.HasOriginalStyle);
                                         
                                         droppedOnOther = true;
                                         break;
@@ -1154,43 +1191,28 @@ namespace Tabify
         // =====================================================================
         //  操作 
         // =====================================================================
-        private async void CloseApp(TabData tab)
+        private void CloseApp(TabData tab)
         {
-            var hWnd = tab.HWnd;
-            _tabs.Remove(tab);
-            TabBar.Children.Remove(tab.Header);
-            RestoreStyles(hWnd);
-            NativeMethods.PostMessage(hWnd, NativeMethods.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-            
-            // ⭐ [要件6] 描画不具合対策：閉じる瞬間に一瞬最小化して復元させ、再描画を強制する
-            NativeMethods.ShowWindow(hWnd, NativeMethods.SW_MINIMIZE);
-            await System.Threading.Tasks.Task.Delay(10);
-            NativeMethods.ShowWindow(hWnd, NativeMethods.SW_RESTORE);
-
-            if (_tabs.Count > 0)
-            {
-                SelectTab(0);
-            }
-            else
-            {
-                // Bug #3: 最後のタブを閉じたら空状態に戻す（左右配置時のクラッシュ防止）
-                DropHintText.Visibility = Visibility.Visible;
-                DropHintTextCenter.Visibility = Visibility.Visible;
-                if (_tabPlacement != "上側 (Top)") ChangeTabPlacement("上側 (Top)");
-            }
-            RecalcTabWidths();
-            LayoutTabs();
+            // 保存確認などでキャンセルされた場合に備え、ここでは閉じる要求だけ送る。
+            // 実際に破棄されたら EVENT_OBJECT_DESTROY / UpdateTabTitles がタブを除去する。
+            NativeMethods.PostMessage(tab.HWnd, NativeMethods.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
         }
 
         private void DetachTab(TabData tab)
         {
             var hWnd = tab.HWnd;
+            int removedIndex = _tabs.IndexOf(tab);
             _tabs.Remove(tab);
             TabBar.Children.Remove(tab.Header);
-            RestoreStyles(hWnd);
-            
+            RestoreStyles(tab);
+
+            int w = tab.OriginalRect.Right - tab.OriginalRect.Left;
+            int h = tab.OriginalRect.Bottom - tab.OriginalRect.Top;
+            if (w < 200 || h < 150) { w = 800; h = 600; }
             NativeMethods.GetCursorPos(out var pt);
-            NativeMethods.SetWindowPos(hWnd, IntPtr.Zero, pt.X - 100, pt.Y - 10, 800, 600, NativeMethods.SWP_SHOWWINDOW | NativeMethods.SWP_FRAMECHANGED);
+            int x = Math.Max(0, pt.X - 100);
+            int y = Math.Max(0, pt.Y - 10);
+            NativeMethods.SetWindowPos(hWnd, IntPtr.Zero, x, y, w, h, NativeMethods.SWP_SHOWWINDOW | NativeMethods.SWP_FRAMECHANGED);
             
             // Bug #4: Hidemaru 等のタイトルバー描画バグ対策: NC領域の完全な再描画を促す
             NativeMethods.ShowWindow(hWnd, NativeMethods.SW_SHOW);
@@ -1200,22 +1222,84 @@ namespace Tabify
 
             if (_tabs.Count > 0)
             {
-                SelectTab(0);
+                SelectTab(Math.Min(Math.Max(removedIndex, 0), _tabs.Count - 1));
             }
             else
             {
+                _selectedIndex = -1;
+                _syncTimer.Stop();
                 DropHintText.Visibility = Visibility.Visible;
                 DropHintTextCenter.Visibility = Visibility.Visible;
+                if (_tabPlacement != "上側 (Top)") ChangeTabPlacement("上側 (Top)");
             }
             RecalcTabWidths();
             LayoutTabs();
         }
 
-        private void RestoreStyles(IntPtr hWnd)
+        internal static void LogError(string context, Exception ex)
         {
+            try
+            {
+                var dir = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Tabify", "logs");
+                System.IO.Directory.CreateDirectory(dir);
+                System.IO.File.AppendAllText(
+                    System.IO.Path.Combine(dir, "tabify.log"),
+                    $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {context}: {ex}\n");
+            }
+            catch { }
+        }
+
+        public void RestoreAllTabs()
+        {
+            foreach (var t in _tabs.ToArray())
+            {
+                try { RestoreStyles(t); NativeMethods.ShowWindow(t.HWnd, NativeMethods.SW_SHOW); } catch { }
+            }
+        }
+
+        private void RemoveDeadTab(TabData dead)
+        {
+            int removedIndex = _tabs.IndexOf(dead);
+            if (removedIndex < 0) return;
+            _tabs.Remove(dead);
+            TabBar.Children.Remove(dead.Header);
+            _origStyles.Remove(dead.HWnd);
+            _origParents.Remove(dead.HWnd);
+            if (_lastSyncHWnd == dead.HWnd) _lastSyncHWnd = IntPtr.Zero;
+            if (_tabs.Count > 0)
+            {
+                RecalcTabWidths();
+                LayoutTabs();
+                SelectTab(Math.Min(Math.Max(removedIndex, 0), _tabs.Count - 1));
+            }
+            else
+            {
+                _selectedIndex = -1;
+                _syncTimer.Stop();
+                DropHintText.Visibility = Visibility.Visible;
+                DropHintTextCenter.Visibility = Visibility.Visible;
+                RecalcTabWidths();
+                LayoutTabs();
+            }
+        }
+
+        private void RestoreStyles(TabData tab)
+        {
+            var hWnd = tab.HWnd;
             bool changed = false;
-            if (_origStyles.TryGetValue(hWnd, out var s)) { NativeMethods.SetWindowLongPtr(hWnd, NativeMethods.GWL_STYLE, s); _origStyles.Remove(hWnd); changed = true; }
-            if (_origParents.TryGetValue(hWnd, out var p)) { NativeMethods.SetParent(hWnd, IntPtr.Zero); NativeMethods.SetWindowLongPtr(hWnd, NativeMethods.GWLP_HWNDPARENT, p); _origParents.Remove(hWnd); changed = true; }
+            if (tab.HasOriginalStyle)
+            {
+                NativeMethods.SetWindowLongPtr(hWnd, NativeMethods.GWL_STYLE, tab.OriginalStyle);
+                NativeMethods.SetWindowLongPtr(hWnd, NativeMethods.GWLP_HWNDPARENT, tab.OriginalParent);
+                _origStyles.Remove(hWnd); _origParents.Remove(hWnd); changed = true;
+            }
+            else
+            {
+                if (_origStyles.TryGetValue(hWnd, out var s)) { NativeMethods.SetWindowLongPtr(hWnd, NativeMethods.GWL_STYLE, s); _origStyles.Remove(hWnd); changed = true; }
+                if (_origParents.TryGetValue(hWnd, out var p)) { NativeMethods.SetWindowLongPtr(hWnd, NativeMethods.GWLP_HWNDPARENT, p); _origParents.Remove(hWnd); changed = true; }
+            }
             if (changed) NativeMethods.SetWindowPos(hWnd, IntPtr.Zero, 0, 0, 0, 0, NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_FRAMECHANGED | NativeMethods.SWP_NOACTIVATE);
         }
 
@@ -1255,33 +1339,7 @@ namespace Tabify
 
             // 無効なタブを除去
             if (deadTabs != null)
-            {
-                foreach (var dead in deadTabs)
-                {
-                    _tabs.Remove(dead);
-                    TabBar.Children.Remove(dead.Header);
-                    _origStyles.Remove(dead.HWnd);
-                    _origParents.Remove(dead.HWnd);
-                }
-
-                if (_tabs.Count > 0)
-                {
-                    if (_selectedIndex >= _tabs.Count)
-                        _selectedIndex = _tabs.Count - 1;
-                    RecalcTabWidths();
-                    LayoutTabs();
-                    SelectTab(_selectedIndex);
-                }
-                else
-                {
-                    _selectedIndex = -1;
-                    _syncTimer.Stop();
-                    DropHintText.Visibility = Visibility.Visible;
-                    DropHintTextCenter.Visibility = Visibility.Visible;
-                    RecalcTabWidths();
-                    LayoutTabs();
-                }
-            }
+                foreach (var dead in deadTabs) RemoveDeadTab(dead);
         }
 
         private void SyncActiveWindow()
@@ -1297,11 +1355,20 @@ namespace Tabify
                 if (src?.CompositionTarget == null) return;
                 double dx = src.CompositionTarget.TransformToDevice.M11;
                 double dy = src.CompositionTarget.TransformToDevice.M22;
-                int cx = Math.Max(1, (int)(ContentArea.ActualWidth * dx));
-                int cy = Math.Max(1, (int)(ContentArea.ActualHeight * dy));
-                uint flags = NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW;
-                if (!IsForeground) flags |= NativeMethods.SWP_NOZORDER;
-                NativeMethods.SetWindowPos(hWnd, IntPtr.Zero, (int)pt.X, (int)pt.Y, cx, cy, flags | NativeMethods.SWP_ASYNCWINDOWPOS | (_isWindowMoving ? NativeMethods.SWP_FRAMECHANGED : 0));
+                int cx = Math.Max(1, (int)Math.Round(ContentArea.ActualWidth * dx));
+                int cy = Math.Max(1, (int)Math.Round(ContentArea.ActualHeight * dy));
+                int x = (int)Math.Round(pt.X);
+                int y = (int)Math.Round(pt.Y);
+                bool visible = NativeMethods.IsWindowVisible(hWnd);
+                if (visible && _lastSyncHWnd == hWnd && _lastSyncX == x && _lastSyncY == y && _lastSyncCx == cx && _lastSyncCy == cy)
+                    return;
+                if (!visible) NativeMethods.ShowWindow(hWnd, NativeMethods.SW_SHOWNOACTIVATE);
+                uint flags = NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOZORDER
+                    | NativeMethods.SWP_NOOWNERZORDER | NativeMethods.SWP_ASYNCWINDOWPOS;
+                if (NativeMethods.SetWindowPos(hWnd, IntPtr.Zero, x, y, cx, cy, flags))
+                {
+                    _lastSyncHWnd = hWnd; _lastSyncX = x; _lastSyncY = y; _lastSyncCx = cx; _lastSyncCy = cy;
+                }
             }
             catch { }
         }
@@ -1311,16 +1378,10 @@ namespace Tabify
         private void Window_Closing(object sender, System.ComponentModel.CancelEventArgs e)
         {
             if (_hookID != IntPtr.Zero) NativeMethods.UnhookWinEvent(_hookID);
+            if (_destroyHookID != IntPtr.Zero) NativeMethods.UnhookWinEvent(_destroyHookID);
             _syncTimer.Stop();
             _highlightTimer.Stop();
-            foreach (var t in _tabs) 
-            { 
-                RestoreStyles(t.HWnd); 
-                // アプリ終了時も同様に対応
-                NativeMethods.ShowWindow(t.HWnd, NativeMethods.SW_MINIMIZE);
-                System.Threading.Thread.Sleep(10);
-                NativeMethods.ShowWindow(t.HWnd, NativeMethods.SW_RESTORE);
-            }
+            RestoreAllTabs();
         }
 
         private async System.Threading.Tasks.Task<ImageSource?> GetAppIconAsync(IntPtr hWnd)

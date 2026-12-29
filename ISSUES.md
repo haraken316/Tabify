@@ -50,7 +50,7 @@
 - **影響**: 無効ハンドルへの操作による予期しない挙動。空のタブが残留する。
 - **対策案**: `_syncTimer` 内で `IsWindow(hWnd)` をチェックし、無効ならタブを自動除去する。`NativeMethods` に `IsWindow` の P/Invoke を追加する。
 
-### ⬜ #W-005: WinEventHook のイベント範囲が狭い
+### ✅ #W-005: WinEventHook のイベント範囲が狭い
 
 - **場所**: `MainWindow.xaml.cs` - コンストラクタ
 - **内容**: `SetWinEventHook` が `EVENT_SYSTEM_MOVESIZESTART` ～ `EVENT_SYSTEM_MOVESIZEEND` の範囲のみをフックしている。対象ウィンドウの破棄（`EVENT_OBJECT_DESTROY`）やフォーカス変更（`EVENT_SYSTEM_FOREGROUND`）などは検知できない。
@@ -64,7 +64,7 @@
 - **影響**: 特定の切り替え順序でタブバーのレイアウトが崩れる可能性。
 - **対策案**: `ChangeTabPlacement` の冒頭で `RowSpan=1, ColumnSpan=1` にリセットしてから各配置の値を設定する。
 
-### ⬜ #W-007: DetachTab 後のウィンドウサイズがハードコード
+### ✅ #W-007: DetachTab 後のウィンドウサイズがハードコード
 
 - **場所**: `MainWindow.xaml.cs` - `DetachTab`
 - **内容**: デタッチ後のウィンドウサイズが `800x600` にハードコードされている。元のウィンドウサイズ情報（アタッチ前の `RECT`）が保存されていないため、元の大きさに戻せない。
@@ -96,13 +96,13 @@
 - **内容**: スクロールモード中にタブをドラッグしてスクロール端に到達しても、自動的にスクロールされない。大量のタブがある場合、端のタブを反対側へ移動するのが困難。
 - **優先度**: 低
 
-### ⬜ #E-003: マルチモニター DPI 混在環境への対応
+### 🔲 #E-003: マルチモニター DPI 混在環境への対応 (v1.0.37 で PerMonitorV2 宣言、実機検証待ち)
 
 - **場所**: `MainWindow.xaml.cs` - `SyncActiveWindow`
 - **内容**: `ContentArea.PointToScreen` と `TransformToDevice` で座標変換しているが、異なる DPI のモニター間でウィンドウを移動した際に正しく追従するか未検証。Per-Monitor DPI Awareness V2 の宣言（`app.manifest`）も未設定。
 - **優先度**: 中
 
-### ⬜ #E-004: エラーログ出力先のハードコード
+### ✅ #E-004: エラーログ出力先のハードコード
 
 - **場所**: `MainWindow.xaml.cs` - `AttachWindow` の catch 節
 - **内容**: `C:\Users\harak\Documents\MyGit\work\20260301-likeGroupy\attach_error.log` という開発者固有のパスにハードコードされている。他の環境では書き込み失敗する。
@@ -123,3 +123,4 @@
 | 日付 | 内容 |
 |------|------|
 | 2026-03-10 | 初版作成（12件: C×1, W×7, E×5） |
+| v1.0.37 | #W-005 EVENT_OBJECT_DESTROY フック、#W-007 元サイズ復元、#E-004 ログを %LOCALAPPDATA%\Tabify\logs へ、PerMonitorV2 manifest、同期キャッシュ/フラグ改善、タブ移動時の元スタイル引き継ぎ、未処理例外時の復元 |

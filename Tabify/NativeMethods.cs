@@ -69,7 +69,9 @@ namespace Tabify
 
         public const uint EVENT_SYSTEM_MOVESIZESTART = 0x000A;
         public const uint EVENT_SYSTEM_MOVESIZEEND = 0x000B;
+        public const uint EVENT_OBJECT_DESTROY = 0x8001;
         public const uint WINEVENT_OUTOFCONTEXT = 0;
+        public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
 
         [DllImport("user32.dll", EntryPoint = "GetWindowLong")]
         private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
@@ -112,12 +114,14 @@ namespace Tabify
         public const uint SWP_FRAMECHANGED = 0x0020;
         public const uint SWP_SHOWWINDOW = 0x0040;
         public const uint SWP_ASYNCWINDOWPOS = 0x4000;
+        public const uint SWP_NOOWNERZORDER = 0x0200;
 
         public const int WM_CLOSE = 0x0010;
         public const int WM_MOVE = 0x0003;
         public const int WM_SIZE = 0x0005;
         public const int WM_ENTERSIZEMOVE = 0x0231;
         public const int WM_EXITSIZEMOVE = 0x0232;
+        public const int WM_WINDOWPOSCHANGED = 0x0047;
 
         [DllImport("user32.dll")]
         public static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
